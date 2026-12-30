@@ -1,0 +1,122 @@
+name: "Build Signed Xiaomi Pad 7 ARM64 Drivers & Fixed UkePadHub"
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-pad7-release.yml"
+
+jobs:
+  build-signed-pack:
+    name: Build & Self-Sign ARM64 Drivers + Fixed UkePadHub
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout uke-woa-repository
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout uke-woa-tools
+        uses: actions/checkout@v4
+        with:
+          repository: MuxYang/uke-woa-tools
+          path: tools-repo
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache pinned WDK 10.0.26100.6584 NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/uke-wdk-26100-6584
+          key: uke-wdk-10.0.26100.6584-v1
+
+      - name: Build all ARM64 drivers & patched UkePadHub, then sign with test cert
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $wdkDir = "$env:RUNNER_TEMP\uke-wdk-26100-6584"
+          $packDir = "$env:RUNNER_TEMP\Pad7-WoA-SignedPack"
+          New-Item -ItemType Directory -Force -Path "$packDir\Drivers", "$packDir\Tools" | Out-Null
+
+          Push-Location repo
+          python tools/uke_build.py `
+            --fetch-wdk "$wdkDir" `
+            --build-all `
+            --check-ufs-imports `
+            --check-inf `
+            --report "$packDir\build-report.json"
+          if ($LASTEXITCODE -ne 0) { throw "Driver build failed" }
+          Pop-Location
+
+          $mainCppPath = "tools-repo\src\main.cpp"
+          $cpp = Get-Content -Raw -Encoding UTF8 $mainCppPath
+          $cpp = $cpp.Replace(
+            "CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)",
+            "CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_WRITE_DATA)"
+          ).Replace(
+            "CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)",
+            "CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_READ_DATA)"
+          )
+          [System.IO.File]::WriteAllText((Resolve-Path $mainCppPath), $cpp, (New-Object System.Text.UTF8Encoding($false)))
+
+          Push-Location tools-repo
+          python build.py --arch arm64
+          if ($LASTEXITCODE -ne 0) { throw "UkePadHub build failed" }
+          Copy-Item "out\arm64\*.exe" "$packDir\Tools\" -Force
+          Pop-Location
+
+          Get-ChildItem "repo\drivers" -Directory | ForEach-Object {
+            $pkg = Join-Path $_.FullName "out\pkg"
+            if (Test-Path $pkg) {
+              $dest = Join-Path "$packDir\Drivers" $_.Name
+              Copy-Item $pkg $dest -Recurse -Force
+            }
+          }
+
+          $cert = New-SelfSignedCertificate `
+            -Type CodeSigningCert `
+            -Subject "CN=Xiaomi Pad 7 WoA Local Build" `
+            -KeyUsage DigitalSignature `
+            -KeyAlgorithm RSA `
+            -KeyLength 2048 `
+            -CertStoreLocation "Cert:\CurrentUser\My" `
+            -NotAfter (Get-Date).AddYears(10)
+          Export-Certificate -Cert $cert -FilePath "$packDir\Pad7LocalBuild.cer" | Out-Null
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe", "$wdkDir\*\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+
+          $inf2cat = Get-ChildItem "$wdkDir\microsoft.windows.wdk.x64\c\bin\*\x86\Inf2Cat.exe" | Select-Object -First 1
+          Get-ChildItem "$packDir\Drivers" -Directory | ForEach-Object {
+            $drvDir = $_.FullName
+            Get-ChildItem $drvDir -Filter "*.sys" | ForEach-Object {
+              & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Failed signing $($_.FullName)" }
+            }
+            Get-ChildItem $drvDir -Filter "*.dll" | ForEach-Object {
+              & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $_.FullName
+            }
+            if ($inf2cat) {
+              Remove-Item "$drvDir\*.cat" -Force -ErrorAction SilentlyContinue
+              & $inf2cat.FullName "/driver:$drvDir" "/os:10_VB_ARM64"
+            }
+            Get-ChildItem $drvDir -Filter "*.cat" | ForEach-Object {
+              & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Failed signing $($_.FullName)" }
+            }
+          }
+          Get-ChildItem "$packDir\Tools" -Filter "*.exe" | ForEach-Object {
+            & $signtool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $_.FullName
+          }
+
+      - name: Upload Signed ARM64 Driver & Tool Pack
+        uses: actions/upload-artifact@v4
+        with:
+          name: Xiaomi-Pad7-Signed-Drivers-And-Tools
+          path: ${{ runner.temp }}/Pad7-WoA-SignedPack
+          retention-days: 30
